@@ -40,6 +40,7 @@ import gzip
 import io
 import sys
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TextIO
 
@@ -74,6 +75,29 @@ def open_text(path: Path) -> TextIO:
     return path.open(encoding="utf-8", errors="replace")
 
 
+def parse_pval(value: object) -> Decimal | None:
+    """Parse a p-value exactly as written, or return None if it is not valid.
+
+    The strongest GWAS hits are often written as 0 or as numbers such as
+    1e-400 that are too small for a float and become 0.0. Parsing with Decimal
+    keeps their written size, so 0 < 1e-400 < 1e-350 < 1e-300 all order
+    correctly and none of them is mistaken for a bad value. Valid means a
+    finite number from 0 to 1 inclusive; negative, above 1, NaN, infinite and
+    non-numeric values return None.
+    """
+    if value is None:
+        return None
+    try:
+        p = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not p.is_finite():
+        return None
+    if p < 0 or p > 1:
+        return None
+    return p
+
+
 def resolve_columns(header: list[str]) -> dict[str, str]:
     """Map canonical field -> actual column name present in this file."""
     lowered = {h.strip().lower(): h for h in header}
@@ -105,17 +129,19 @@ def clump(
     Kept leads are tracked per chromosome so an entire genome does not get
     rescanned for every candidate.
     """
-    parsed: list[tuple[float, str, int, dict[str, str]]] = []
+    parsed: list[tuple[Decimal, str, int, dict[str, str]]] = []
     for row in rows:
         stats.total_in += 1
         try:
-            p = float(row[cols["pval"]])
+            p = parse_pval(row[cols["pval"]])
             chrom = str(row[cols["chr"]]).strip().removeprefix("chr")
             pos = int(float(row[cols["pos"]]))
         except (KeyError, TypeError, ValueError):
             stats.unparseable += 1
             continue
-        if not (0.0 < p <= 1.0):
+        # 0 and values that underflow a float (1e-400) are valid and rank
+        # ahead of every larger p-value; see parse_pval.
+        if p is None:
             stats.unparseable += 1
             continue
         parsed.append((p, chrom, pos, row))
@@ -183,6 +209,21 @@ def self_test() -> int:
     if stats4.unparseable != 1:
         failures.append(f"malformed row not counted (unparseable={stats4.unparseable})")
 
+    # The strongest hits, written as 0 or too small for a float, must be kept
+    # as leads rather than counted as unparseable.
+    rows5 = [
+        mk("lead", "1", 1_000_000, 0.0) | {"P": "1e-400"},
+        mk("near", "1", 1_100_000, 1e-15),
+        mk("far", "1", 5_000_000, 1e-9),
+    ]
+    stats5 = ClumpStats()
+    kept5 = [r["SNP"] for r in clump(rows5, cols, 500_000, stats5)]
+    if kept5 != ["lead", "far"] or stats5.unparseable != 0:
+        failures.append(
+            f"underflowing p-value mishandled: kept={kept5}, "
+            f"unparseable={stats5.unparseable}"
+        )
+
     # Column resolution must handle an alternative header spelling.
     try:
         r = resolve_columns(["rsID", "chromosome", "base_pair_location", "p_value"])
@@ -213,7 +254,7 @@ def main() -> int:
     ap.add_argument("--output", help="clumped output path")
     ap.add_argument("--window-kb", type=int, default=500,
                     help="clumping window in kb (default 500)")
-    ap.add_argument("--p-threshold", type=float, default=None,
+    ap.add_argument("--p-threshold", type=_threshold_arg, default=None,
                     help="optionally keep only variants below this p-value first")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
@@ -245,10 +286,12 @@ def main() -> int:
 
     if args.p_threshold is not None:
         before = len(rows)
+        # Rows with an invalid p-value are passed on so clump() counts them as
+        # unparseable instead of letting them vanish here. Valid rows, including
+        # 0 and values too small for a float, are compared exactly.
         rows = [
             r for r in rows
-            if _safe_float(r.get(cols["pval"])) is not None
-            and _safe_float(r.get(cols["pval"])) < args.p_threshold  # type: ignore[operator]
+            if (p := parse_pval(r.get(cols["pval"]))) is None or p < args.p_threshold
         ]
         print(f"p-value filter < {args.p_threshold}: {before:,} -> {len(rows):,} variants")
 
@@ -275,11 +318,15 @@ def main() -> int:
     return 0
 
 
-def _safe_float(v: str | None) -> float | None:
+def _threshold_arg(text: str) -> Decimal:
+    """argparse type for --p-threshold: an exact positive number."""
     try:
-        return float(v)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
+        t = Decimal(text.strip())
+    except (InvalidOperation, ValueError):
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not t.is_finite() or t <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive number: {text!r}")
+    return t
 
 
 if __name__ == "__main__":
