@@ -213,7 +213,27 @@ def score(genome: dict[str, str], rows: list[dict[str, str]]) -> ScoreResult:
             res.variants_ambiguous_skipped += 1
             continue
 
-        if effect_allele in observed:
+        if other_allele:
+            # With both alleles known, every base of the call has to fit the
+            # scoring file's pair: all of them on the reported strand, or all
+            # of them on the opposite strand. A call that matches the effect
+            # allele while its other base fits neither pair (A/G against an
+            # A/C score) is a different variant or a mis-call, so it is not
+            # scored at all rather than scored on the half that happens to fit.
+            same_strand = {effect_allele, other_allele}
+            flipped_strand = {
+                COMPLEMENT[effect_allele], COMPLEMENT.get(other_allele, "")
+            } - {""}
+            if observed <= same_strand:
+                dosage = _dosage(genotype, effect_allele)
+            elif observed <= flipped_strand:
+                dosage = _dosage(genotype, COMPLEMENT[effect_allele])
+                if dosage:
+                    res.variants_strand_flipped += 1
+            else:
+                res.variants_allele_mismatch += 1
+                continue
+        elif effect_allele in observed:
             dosage = _dosage(genotype, effect_allele)
         else:
             # The call may simply be reported on the opposite strand.
@@ -222,15 +242,11 @@ def score(genome: dict[str, str], rows: list[dict[str, str]]) -> ScoreResult:
                 dosage = _dosage(genotype, flipped)
                 res.variants_strand_flipped += 1
             else:
-                # Homozygous for the other allele is a legitimate zero dosage;
-                # anything else means the alleles genuinely disagree.
-                if other_allele and observed <= {
-                    other_allele, COMPLEMENT.get(other_allele, "")
-                }:
-                    dosage = 0
-                else:
-                    res.variants_allele_mismatch += 1
-                    continue
+                # Without an other_allele there is nothing to check the rest
+                # of the call against, so a call with neither form of the
+                # effect allele cannot be told apart from a disagreeing one.
+                res.variants_allele_mismatch += 1
+                continue
 
         res.variants_matched += 1
         res.effect_alleles_counted += dosage
