@@ -61,13 +61,20 @@ EOF
 
 detect_build() {
   # Consumer exports state their reference build in the comment header.
-  # Reporting what the file says beats assuming.
-  local f="$1" header
+  # Reporting what the file says beats assuming. Prints GRCh37, GRCh38,
+  # NCBI36 (older than any build the imputation servers accept) or UNKNOWN.
+  # A header that names more than one build is UNKNOWN: guessing between them
+  # is exactly the mistake this check exists to prevent.
+  local f="$1" header n found=""
   header=$(head -c 8000 "$f" 2>/dev/null | grep '^#' || true)
-  if grep -qiE 'build 3[78]|grch38|hg38' <<<"$header"; then
-    echo "GRCh38"
-  elif grep -qiE 'build 3[67]|grch37|hg19' <<<"$header"; then
-    echo "GRCh37"
+  # Each pattern ends at a non-digit so "build 37" never matches "build 370";
+  # "build 37.1" (AncestryDNA) and "build=37" (a 23andMe URL) still match.
+  grep -qiE '(build[[:space:]=]*37|grch37|hg19)([^0-9]|$)' <<<"$header" && found="$found GRCh37"
+  grep -qiE '(build[[:space:]=]*38|grch38|hg38)([^0-9]|$)' <<<"$header" && found="$found GRCh38"
+  grep -qiE '(build[[:space:]=]*36|ncbi36|hg18)([^0-9]|$)' <<<"$header" && found="$found NCBI36"
+  n=$(wc -w <<<"$found" | tr -d ' ')
+  if [ "$n" -eq 1 ]; then
+    echo "${found# }"
   else
     echo "UNKNOWN"
   fi
@@ -87,16 +94,21 @@ check_prereqs || die "install the missing tools above, then re-run"
 
 BUILD=$(detect_build "$RAW")
 info "reference build declared by your file: $BUILD"
+if [ "$BUILD" = "NCBI36" ]; then
+  die "this file is on NCBI36/hg18, which is not supported: the imputation servers accept GRCh37/hg19 or GRCh38/hg38 only. Lift it over to GRCh37 first."
+fi
 if [ "$BUILD" = "UNKNOWN" ]; then
   warn "could not read a build from the file header."
   warn "Find it before submitting -- an imputation run on the wrong build is silently wrong."
   warn "Most consumer exports from the last decade are GRCh37/hg19, but verify yours."
 fi
 
+# Resolve the input path before changing directory, so a relative path such as
+# raw_export.txt still points at the file the caller meant.
+RAW_ABS="$(cd "$(dirname "$RAW")" && pwd)/$(basename "$RAW")"
 mkdir -p "$OUTDIR"
 cd "$OUTDIR"
 OUTDIR_ABS="$PWD"
-RAW_ABS="$(cd "$(dirname "$RAW")" && pwd)/$(basename "$RAW")"
 
 info "converting export to plink binary format"
 # --23file reads the 23andMe layout directly. AncestryDNA and MyHeritage
