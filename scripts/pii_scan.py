@@ -40,6 +40,16 @@ SKIP_SUFFIXES = {
 }
 # The scanner itself and its fixtures contain deliberate example patterns.
 SELF_EXEMPT = {"scripts/pii_scan.py", "tests/fixtures/pii_positive_samples.txt"}
+# Synthetic genotype rows that live inside another script's string literal,
+# where a trailing pii-scan:allow comment would change the sample data. Only
+# these exact lines, in this one file, are excused, and only from the
+# genotype_row rule; any other row added there still fails the scan.
+SYNTHETIC_GENOTYPE_ROWS: dict[str, frozenset[str]] = {
+    "scripts/normalize_raw_dna.py": frozenset({
+        '"rs4477212","1","82154","AA"',
+        '"rs3094315","1","752566","AG"',
+    }),
+}
 
 
 @dataclass(frozen=True)
@@ -102,6 +112,21 @@ RULES: tuple[Rule, ...] = (
         _c(r"\brs\d{3,}\b[\s:=(]*\b(?:[ACGT]{1,2}[/|]?[ACGT]{0,2}|"
            r"hom|het|homozygous|heterozygous)\b"),
         "rsID paired with a genotype -- that is a person's result, not a citation",
+    ),
+    Rule(
+        "genotype_row",
+        # A raw-export row: rsID, chromosome, position, then the call as one
+        # genotype column (AA, CT, --, D) or two allele columns (A, G).
+        # Tab or comma separated, each field optionally quoted. Anchored to the
+        # whole line so a PGS scoring row (alleles followed by a weight) is not
+        # a match. Real dbSNP IDs never start with 0, so rs0000001-style
+        # placeholders in synthetic test data are not treated as a person's row.
+        _c(r"""^\s*(?P<q>["']?)rs[1-9]\d*(?P=q)"""
+           r"""\s*[\t,]\s*(?P<q2>["']?)(?:chr)?(?:[1-9]|1\d|2[0-6]|x|y|xy|mt|m)(?P=q2)"""
+           r"""\s*[\t,]\s*(?P<q3>["']?)\d+(?P=q3)"""
+           r"""\s*[\t,]\s*(?P<q4>["']?)[ACGTDI0-]{1,2}(?P=q4)"""
+           r"""(?:\s*[\t,]\s*(?P<q5>["']?)[ACGTDI0-](?P=q5))?\s*$"""),
+        "raw genotype row (rsID, chromosome, position, call) -- that is a person's data",
     ),
     Rule(
         "apoe_genotype",
@@ -177,6 +202,61 @@ RULES: tuple[Rule, ...] = (
 )
 
 
+class UndecodableFile(ValueError):
+    """The file is not text in an encoding the scanner can read."""
+
+
+# Longest BOM first: the UTF-32-LE BOM begins with the UTF-16-LE BOM.
+_BOMS: tuple[tuple[bytes, str], ...] = (
+    (b"\xff\xfe\x00\x00", "utf-32-le"),
+    (b"\x00\x00\xfe\xff", "utf-32-be"),
+    (b"\xef\xbb\xbf", "utf-8"),
+    (b"\xff\xfe", "utf-16-le"),
+    (b"\xfe\xff", "utf-16-be"),
+)
+
+
+def _guess_bomless_utf16(data: bytes) -> str | None:
+    """Spot UTF-16 without a BOM by where its NUL bytes fall.
+
+    Mostly-ASCII UTF-16 has a NUL in every other byte. That is also valid
+    UTF-8, so without this check such a file would "decode" and match nothing.
+    """
+    if len(data) < 2 or len(data) % 2:
+        return None
+    sample = data[:65536]
+    pairs = len(sample) // 2
+    even_nuls = sample[0::2].count(0)
+    odd_nuls = sample[1::2].count(0)
+    if odd_nuls >= pairs * 0.3 and even_nuls <= pairs * 0.05:
+        return "utf-16-le"
+    if even_nuls >= pairs * 0.3 and odd_nuls <= pairs * 0.05:
+        return "utf-16-be"
+    return None
+
+
+def decode_text(data: bytes) -> str:
+    """Decode a file's bytes as UTF-8, UTF-16 or UTF-32, or raise UndecodableFile."""
+    for bom, encoding in _BOMS:
+        if data.startswith(bom):
+            try:
+                return data[len(bom):].decode(encoding)
+            except UnicodeDecodeError as exc:
+                raise UndecodableFile(f"invalid {encoding} after its byte-order mark: {exc}") from exc
+    if b"\x00" in data:
+        encoding = _guess_bomless_utf16(data)
+        if encoding is None:
+            raise UndecodableFile("contains NUL bytes and is not UTF-16 text")
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError as exc:
+            raise UndecodableFile(f"looks like {encoding} but does not decode: {exc}") from exc
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise UndecodableFile(f"not valid UTF-8 or UTF-16 text: {exc}") from exc
+
+
 def iter_files(roots: list[Path]) -> list[Path]:
     out: list[Path] = []
     for root in roots:
@@ -195,19 +275,28 @@ def iter_files(roots: list[Path]) -> list[Path]:
 
 
 def scan_file(path: Path) -> list[tuple[int, str, str, str]]:
-    """Return (line_no, rule_name, why, excerpt) for each hit. Raises on read error."""
+    """Return (line_no, rule_name, why, excerpt) for each hit.
+
+    Raises on a read error, and raises UndecodableFile for a file that is not
+    UTF-8/UTF-16/UTF-32 text unless its suffix is in SKIP_SUFFIXES.
+    """
     rel = path.relative_to(REPO_ROOT).as_posix() if path.is_relative_to(REPO_ROOT) else path.as_posix()
     if rel in SELF_EXEMPT:
         return []
     try:
-        text = path.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        return []  # genuinely binary; SKIP_SUFFIXES catches the known ones
+        text = decode_text(path.read_bytes())
+    except UndecodableFile:
+        if path.suffix.lower() in SKIP_SUFFIXES:
+            return []  # a known binary type passed explicitly on the command line
+        raise  # fail closed: main() reports the file and exits 2
     findings: list[tuple[int, str, str, str]] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
         if "pii-scan:allow" in line:
             continue
+        excused = SYNTHETIC_GENOTYPE_ROWS.get(rel, frozenset())
         for rule in RULES:
+            if rule.name == "genotype_row" and line.strip() in excused:
+                continue
             m = rule.pattern.search(line)
             if m:
                 excerpt = m.group(0)
@@ -223,6 +312,8 @@ SELF_TEST_CASES: tuple[tuple[str, str], ...] = (
     ("dob", "DOB: 1990-01-02"),
     ("street_address", "1234 Example Street, Apt 5"),
     ("genotype_call", "rs429358 CT was observed"),
+    ("genotype_row", "rs4477212\t1\t82154\tAA"),
+    ("genotype_row", '"rs4477212","1","82154","A","G"'),
     ("apoe_genotype", "APOE e3/e4 carrier"),
     ("star_allele_call", "CYP2C19 intermediate metabolizer"),
     ("lab_value", "HbA1c of 5.4 %"),
@@ -254,6 +345,7 @@ def self_test() -> int:
         "Contact the maintainer at maintainer@example.com",
         "Store your export under ~/genome-data/raw.txt",
         "The PGS Catalog lists scores such as PGS000018.",
+        "rs4477212\t1\t82154\tA\tG\t0.1032",  # PGS scoring row: public weights
         "GoodLabs booking page: https://goodlabs.com/book-tests/donation",
     )
     for neg in negatives:
